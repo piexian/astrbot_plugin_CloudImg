@@ -2,8 +2,8 @@
     "verify_ssl": {
         "description": "验证 SSL 证书",
         "type": "bool",
-        "hint": "自签/内网证书可关闭。",
-        "default": false
+        "hint": "默认开启；自签/内网证书请关闭。",
+        "default": true
     },
     "server": {
         "type": "object",

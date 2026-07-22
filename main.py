@@ -22,7 +22,7 @@ class CloudImgPlugin(Star):
         self.config = config
 
         # ── 全局 ──
-        self.verify_ssl = bool(config.get("verify_ssl", False))
+        self.verify_ssl = bool(config.get("verify_ssl", True))
 
         # ── 图床连接 ──
         server = config.get("server", {})
@@ -1331,27 +1331,26 @@ class CloudImgPlugin(Star):
         }
 
         tokens = [a.strip() for a in args if a and str(a).strip()]
-        remaining: list[str] = []
-        for token in tokens:
-            lower = token.lower()
-            if lower in type_aliases:
-                file_type = type_aliases[lower]
-            else:
-                remaining.append(token)
-
-        if not remaining:
+        if not tokens:
             return dir_path, page, file_type
 
-        if len(remaining) == 1 and re.fullmatch(r"\d+", remaining[0]):
-            page = max(1, int(remaining[0]))
+        if len(tokens) >= 2 and tokens[-1].lower() in type_aliases:
+            file_type = type_aliases[tokens[-1].lower()]
+            tokens = tokens[:-1]
+
+        if not tokens:
             return dir_path, page, file_type
 
-        if len(remaining) >= 2 and re.fullmatch(r"\d+", remaining[-1]):
-            page = max(1, int(remaining[-1]))
-            dir_path = remaining[0] if len(remaining) == 2 else " ".join(remaining[:-1])
+        if len(tokens) == 1 and re.fullmatch(r"\d+", tokens[0]):
+            page = max(1, int(tokens[0]))
             return dir_path, page, file_type
 
-        dir_path = remaining[0] if len(remaining) == 1 else " ".join(remaining)
+        if len(tokens) >= 2 and re.fullmatch(r"\d+", tokens[-1]):
+            page = max(1, int(tokens[-1]))
+            dir_path = tokens[0] if len(tokens) == 2 else " ".join(tokens[:-1])
+            return dir_path, page, file_type
+
+        dir_path = tokens[0] if len(tokens) == 1 else " ".join(tokens)
         return dir_path, page, file_type
 
     # ==================== 命令处理方法 ====================
@@ -1471,8 +1470,9 @@ class CloudImgPlugin(Star):
             )
             return
 
-        has_confirm = any(p.lower() == "confirm" or p == "确认" for p in parts)
-        path_tokens = [p for p in parts if p.lower() != "confirm" and p != "确认"]
+        last = parts[-1]
+        has_confirm = last.lower() == "confirm" or last == "确认"
+        path_tokens = parts[:-1] if has_confirm else parts
         path = " ".join(path_tokens).strip()
 
         if not path:
