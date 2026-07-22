@@ -4,7 +4,7 @@ import os
 import random
 import re
 import string
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import aiohttp
 
@@ -21,18 +21,31 @@ class CloudImgPlugin(Star):
         super().__init__(context)
         self.config = config
 
+        # ── 全局 ──
+        self.verify_ssl = bool(config.get("verify_ssl", False))
+
         # ── 图床连接 ──
         server = config.get("server", {})
-        self.base_url = server.get("base_url", "")
+        self.base_url = self._normalize_base_url(server.get("base_url", ""))
         self.upload_api_url = self.base_url
         self.public_base_url = self._normalize_base_url(server.get("public_base_url", ""))
-        self.auth_code = server.get("auth_code", "")
+        self.auth_code = str(server.get("auth_code", "") or "").strip()
+        self.api_token = str(server.get("api_token", "") or "").strip()
         self.random_path_suffix = "/random?form=text"
 
         # ── 上传设置 ──
         upload = config.get("upload", {})
         self.upload_admin_only = upload.get("admin_only", True)
         self.show_upload_link = upload.get("show_link", True)
+
+        # ── 管理功能设置 ──
+        manage = config.get("manage", {})
+        self.list_page_size = self._clamp_config_int(
+            manage.get("list_page_size", 10),
+            min_value=5,
+            max_value=50,
+            default=10,
+        )
 
         # ── 随机获取设置 ──
         randomizer = config.get("randomizer", {})
@@ -269,6 +282,82 @@ class CloudImgPlugin(Star):
     def _normalize_base_url(self, value: object) -> str:
         return str(value or "").strip().rstrip("/")
 
+    def _build_connector(self) -> aiohttp.TCPConnector:
+        """按 self.verify_ssl 构造 connector，全插件 HTTP 共用。"""
+        return aiohttp.TCPConnector(ssl=self.verify_ssl)
+
+    def _auth_headers(self) -> dict[str, str]:
+        token = (self.api_token or "").strip()
+        if not token:
+            return {}
+        return {"Authorization": f"Bearer {token}"}
+
+    def _require_api_token(self) -> str | None:
+        """返回错误文案；None 表示可用。"""
+        if (self.api_token or "").strip():
+            return None
+        return "请先在插件配置中填写 API Token（列表/删除必填）。详见 README。"
+
+    def _require_base_url(self) -> str | None:
+        if self.base_url:
+            return None
+        return "请先配置 base_url。"
+
+    async def _api_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict | None = None,
+        data: aiohttp.FormData | None = None,
+        require_token: bool = True,
+        expect_json: bool = True,
+    ):
+        """通用图床请求。成功返回 JSON(dict/list) 或文本；失败返回中文错误字符串。"""
+        base_err = self._require_base_url()
+        if base_err:
+            return base_err
+
+        if require_token:
+            token_err = self._require_api_token()
+            if token_err:
+                return token_err
+
+        normalized_path = (path or "").strip()
+        if not normalized_path.startswith("/"):
+            normalized_path = f"/{normalized_path}"
+        url = f"{self.base_url}{normalized_path}"
+        headers = self._auth_headers() if require_token or self.api_token else {}
+
+        try:
+            async with aiohttp.ClientSession(connector=self._build_connector()) as session:
+                async with session.request(
+                    method.upper(),
+                    url,
+                    params=params,
+                    data=data,
+                    headers=headers or None,
+                ) as response:
+                    response_text = await response.text()
+                    if response.status != 200:
+                        return self._handle_response_error(response.status, response_text)
+
+                    if not expect_json:
+                        return response_text
+
+                    text = (response_text or "").strip()
+                    if not text:
+                        return {}
+
+                    try:
+                        return json.loads(text)
+                    except json.JSONDecodeError:
+                        logger.error(f"API 响应不是有效 JSON: path={normalized_path}")
+                        return "操作失败: 图床返回了非 JSON 响应"
+        except Exception as e:
+            logger.error(f"API 请求失败: method={method}, path={normalized_path}, err={type(e).__name__}: {e}")
+            return "请求失败，请检查网络与 base_url。"
+
     def _build_url_from_base(self, base_url: str, path: str) -> str:
         normalized_base = self._normalize_base_url(base_url)
         normalized_path = (path or "").strip()
@@ -350,14 +439,16 @@ class CloudImgPlugin(Star):
                 final_content_type = random.choice(types)
                 logger.debug(f"本地随机媒体类型：{final_content_type}")
 
-        api_request_url = f"{self.base_url}/random?form=text&content={final_content_type}"
+        params = {
+            "form": "text",
+            "content": final_content_type,
+        }
         if folder_name:
-            api_request_url += f"&dir={folder_name}"
+            params["dir"] = folder_name
 
-        ssl_context = aiohttp.TCPConnector(verify_ssl=False)
-        async with aiohttp.ClientSession(connector=ssl_context) as session:
-            try:
-                async with session.get(api_request_url) as response:
+        try:
+            async with aiohttp.ClientSession(connector=self._build_connector()) as session:
+                async with session.get(f"{self.base_url}/random", params=params) as response:
                     if response.status != 200:
                         response_text = await response.text()
                         return self._handle_response_error(response.status, response_text)
@@ -374,10 +465,9 @@ class CloudImgPlugin(Star):
                         "file_url": file_url,
                         "relative_file_path": relative_file_path,
                     }
-
-            except Exception as e:
-                logger.error(f"请求随机媒体失败: {e}")
-                return "请求失败，请检查网络、base_url 与文件夹名。"
+        except Exception as e:
+            logger.error(f"请求随机媒体失败: {e}")
+            return "请求失败，请检查网络、base_url 与文件夹名。"
 
     async def get_random_file_from_keyword(self, keyword: str, folder_name: str = "", content_type: str = "image,video"):
         if self.keyword_recent_media_limit <= 0:
@@ -442,16 +532,16 @@ class CloudImgPlugin(Star):
         """处理 API 响应错误，记录日志并返回友好提示"""
         error_map = {
             400: "请求参数错误",
-            401: "身份验证失败，请检查 auth_code",
-            403: "权限不足，请检查 auth_code 是否正确",
-            404: "资源未找到，请检查文件夹名是否正确",
+            401: "身份验证失败，请检查 API Token 或 auth_code",
+            403: "权限不足，请检查 API Token 权限（upload/list/delete）或 auth_code",
+            404: "资源未找到，请检查路径或文件夹名是否正确",
             413: "文件体积超过限制",
             500: "图床服务器内部错误",
             502: "图床服务网关错误",
             503: "图床服务不可用",
             504: "图床服务网关超时"
         }
-        
+
         friendly_msg = error_map.get(status, f"未知错误 (HTTP {status})")
         logger.error(f"API 请求失败: status={status}, response={response_text}")
         return f"操作失败: {friendly_msg}"
@@ -466,7 +556,7 @@ class CloudImgPlugin(Star):
     async def download_image(self, url: str) -> bytes | None:
         """下载图片并返回字节数据"""
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(connector=self._build_connector()) as session:
                 async with session.get(url) as resp:
                     resp.raise_for_status()
                     return await resp.read()
@@ -574,41 +664,52 @@ class CloudImgPlugin(Star):
         data = aiohttp.FormData()
         data.add_field('file', image_data, filename=filename, content_type=content_type)
 
-        params = {}
-        if self.auth_code:
-            params['authCode'] = self.auth_code
-        params['serverCompress'] = 'false'  # 禁用压缩
-        params['uploadFolder'] = folder_name
-        params['returnFormat'] = 'full'  # 使用完整格式
+        params = {
+            "serverCompress": "false",
+            "uploadFolder": folder_name,
+            "returnFormat": "full",
+        }
+        # Token 优先；无 Token 时回退 authCode
+        if not self.api_token and self.auth_code:
+            params["authCode"] = self.auth_code
+
+        headers = self._auth_headers()
 
         try:
-            async with aiohttp.ClientSession() as session:
-                async with session.post(upload_url, data=data, params=params) as response:
+            async with aiohttp.ClientSession(connector=self._build_connector()) as session:
+                async with session.post(
+                    upload_url,
+                    data=data,
+                    params=params,
+                    headers=headers or None,
+                ) as response:
                     response_text = await response.text()
 
                     if response.status != 200:
                         return self._handle_response_error(response.status, response_text)
 
                     try:
-                        response_json = json.loads(response_text) # Use json.loads since we already have response_text
+                        response_json = json.loads(response_text)
 
                         if isinstance(response_json, list) and len(response_json) > 0:
                             src_path = response_json[0].get('src', '')
                             if src_path:
                                 return self._build_upload_display_url(src_path)
-                            else:
-                                logger.error(f"上传成功但未找到链接，响应: {response_text}")
-                                return "上传成功但未找到链接"
-                        elif 'data' in response_json and isinstance(response_json['data'], list) and len(response_json['data']) > 0:
+                            logger.error(f"上传成功但未找到链接，响应: {response_text}")
+                            return "上传成功但未找到链接"
+                        if (
+                            isinstance(response_json, dict)
+                            and 'data' in response_json
+                            and isinstance(response_json['data'], list)
+                            and len(response_json['data']) > 0
+                        ):
                             src_path = response_json['data'][0].get('src', '')
                             if src_path:
                                 return self._build_upload_display_url(src_path)
-                            else:
-                                logger.error(f"上传成功但未找到链接，响应: {response_text}")
-                                return "上传成功但未找到链接"
-                        else:
-                            logger.error(f"上传响应格式错误，响应: {response_text}")
-                            return "上传响应格式错误"
+                            logger.error(f"上传成功但未找到链接，响应: {response_text}")
+                            return "上传成功但未找到链接"
+                        logger.error(f"上传响应格式错误，响应: {response_text}")
+                        return "上传响应格式错误"
                     except json.JSONDecodeError:
                         logger.error(f"上传响应不是有效的JSON格式，响应: {response_text}")
                         return "上传响应不是有效的JSON格式"
@@ -1050,6 +1151,209 @@ class CloudImgPlugin(Star):
 
         return None, filename, "无法获取媒体文件数据"
 
+    # ==================== 列表 / 统计 / 删除 API ====================
+
+    async def list_files(
+        self,
+        dir_path: str = "",
+        start: int = 0,
+        count: int | None = None,
+        *,
+        recursive: bool = False,
+        search: str = "",
+        file_type: str = "",
+        sum_only: bool = False,
+    ):
+        """调用 GET /api/manage/list。成功返回 dict，失败返回错误字符串。"""
+        page_size = self.list_page_size if count is None else count
+        params: dict = {
+            "start": start,
+            "count": -1 if sum_only else page_size,
+        }
+        if sum_only:
+            params["sum"] = "true"
+        if dir_path:
+            params["dir"] = dir_path
+        if recursive:
+            params["recursive"] = "true"
+        if search:
+            params["search"] = search
+        if file_type:
+            params["fileType"] = file_type
+
+        result = await self._api_request("GET", "/api/manage/list", params=params, require_token=True)
+        if isinstance(result, str):
+            return result
+        if not isinstance(result, dict):
+            return "操作失败: 列表响应格式异常"
+        return result
+
+    async def delete_path(self, path: str, *, is_folder: bool = False):
+        """调用 GET /api/manage/delete/{path}。成功返回 dict，失败返回错误字符串。"""
+        normalized = (path or "").strip().lstrip("/")
+        if not normalized:
+            return "请指定要删除的路径。"
+
+        encoded = quote(normalized, safe="/")
+        params = {"folder": "true"} if is_folder else None
+        result = await self._api_request(
+            "GET",
+            f"/api/manage/delete/{encoded}",
+            params=params,
+            require_token=True,
+        )
+        if isinstance(result, str):
+            return result
+        if not isinstance(result, dict):
+            return "操作失败: 删除响应格式异常"
+        return result
+
+    def _format_list_reply(
+        self,
+        data: dict,
+        dir_path: str,
+        page: int,
+        page_size: int,
+        file_type: str = "",
+    ) -> str:
+        display_dir = dir_path.strip() or "/"
+        directories = data.get("directories") or []
+        files = data.get("files") or []
+        total = data.get("totalCount")
+        if total is None:
+            total = data.get("returnedCount", len(files))
+
+        lines = [f"📁 目录: {display_dir}"]
+        if file_type:
+            lines.append(f"类型筛选: {file_type}")
+
+        if directories:
+            dir_names = []
+            for d in directories:
+                name = str(d).strip().rstrip("/")
+                dir_names.append(name.split("/")[-1] if name else str(d))
+            lines.append(f"子目录: {', '.join(dir_names)}")
+        else:
+            lines.append("子目录: （无）")
+
+        returned = len(files) if isinstance(files, list) else 0
+        lines.append(f"文件 (第 {page} 页，共 {total} 个，本页 {returned} 个):")
+        if not files:
+            lines.append("（本页无文件）")
+        else:
+            for i, item in enumerate(files, start=1):
+                if isinstance(item, dict):
+                    name = item.get("name") or item.get("src") or str(item)
+                else:
+                    name = str(item)
+                lines.append(f"{i}. {name}")
+
+        try:
+            total_int = int(total)
+        except (TypeError, ValueError):
+            total_int = returned
+        total_pages = max(1, (total_int + page_size - 1) // page_size) if page_size > 0 else 1
+        if page < total_pages:
+            if dir_path:
+                next_cmd = f"/imglist {dir_path} {page + 1}"
+            else:
+                next_cmd = f"/imglist {page + 1}"
+            if file_type == "image":
+                next_cmd = f"{next_cmd} img"
+            elif file_type == "video":
+                next_cmd = f"{next_cmd} vid"
+            lines.append(f"下一页: {next_cmd}")
+
+        return "\n".join(lines)
+
+    def _extract_plain_text(self, event: AstrMessageEvent) -> str:
+        """提取消息纯文本（优先 Plain 段）。"""
+        for seg in event.get_messages():
+            if isinstance(seg, Plain) and getattr(seg, "text", None):
+                return str(seg.text).strip()
+        message_str = getattr(event, "message_str", None)
+        if isinstance(message_str, str) and message_str.strip():
+            return message_str.strip()
+        get_msg = getattr(event, "get_message_str", None)
+        if callable(get_msg):
+            try:
+                value = get_msg()
+                if isinstance(value, str):
+                    return value.strip()
+            except Exception:
+                pass
+        return ""
+
+    def _strip_command_prefix(self, text: str, command_names: set[str]) -> str:
+        """去掉唤醒前缀与命令名，返回剩余参数字符串。"""
+        message_text = (text or "").strip()
+        if not message_text:
+            return ""
+
+        try:
+            cfg = self.context.get_config()
+        except Exception:
+            cfg = {}
+        wake_prefixes = cfg.get("wake_prefix", []) if isinstance(cfg, dict) else []
+        if isinstance(wake_prefixes, str):
+            wake_prefixes = [wake_prefixes]
+        for prefix in wake_prefixes:
+            if isinstance(prefix, str) and prefix and message_text.startswith(prefix):
+                message_text = message_text[len(prefix):].strip()
+                break
+
+        if message_text.startswith("/"):
+            message_text = message_text[1:].strip()
+
+        parts = message_text.split()
+        if not parts:
+            return ""
+
+        first = parts[0].lower()
+        names = {n.lower() for n in command_names}
+        if first in names:
+            return " ".join(parts[1:]).strip()
+        return " ".join(parts[1:]).strip() if len(parts) > 1 else ""
+
+    def _parse_imglist_args(self, args: list[str]) -> tuple[str, int, str]:
+        """解析 /imglist 参数 -> (dir, page, file_type)。"""
+        dir_path = ""
+        page = 1
+        file_type = ""
+
+        type_aliases = {
+            "img": "image",
+            "image": "image",
+            "i": "image",
+            "vid": "video",
+            "video": "video",
+            "v": "video",
+        }
+
+        tokens = [a.strip() for a in args if a and str(a).strip()]
+        remaining: list[str] = []
+        for token in tokens:
+            lower = token.lower()
+            if lower in type_aliases:
+                file_type = type_aliases[lower]
+            else:
+                remaining.append(token)
+
+        if not remaining:
+            return dir_path, page, file_type
+
+        if len(remaining) == 1 and re.fullmatch(r"\d+", remaining[0]):
+            page = max(1, int(remaining[0]))
+            return dir_path, page, file_type
+
+        if len(remaining) >= 2 and re.fullmatch(r"\d+", remaining[-1]):
+            page = max(1, int(remaining[-1]))
+            dir_path = remaining[0] if len(remaining) == 2 else " ".join(remaining[:-1])
+            return dir_path, page, file_type
+
+        dir_path = remaining[0] if len(remaining) == 1 else " ".join(remaining)
+        return dir_path, page, file_type
+
     # ==================== 命令处理方法 ====================
 
     @filter.command("img")
@@ -1060,6 +1364,151 @@ class CloudImgPlugin(Star):
             yield event.chain_result(result)
         else:
             yield event.plain_result(result)
+
+    @filter.command("imglist", alias={"列表"})
+    async def cmd_imglist(self, event: AstrMessageEvent):
+        """列出图床目录文件：/imglist [目录] [页码] [img|vid]"""
+        if not event.is_admin():
+            yield event.plain_result("此指令仅限管理员使用")
+            return
+
+        arg_text = self._strip_command_prefix(
+            self._extract_plain_text(event),
+            {"imglist", "列表"},
+        )
+        args = [p for p in arg_text.split() if p]
+        dir_path, page, file_type = self._parse_imglist_args(args)
+        page_size = self.list_page_size
+        start = (page - 1) * page_size
+
+        result = await self.list_files(
+            dir_path=dir_path,
+            start=start,
+            count=page_size,
+            file_type=file_type,
+        )
+        if isinstance(result, str):
+            yield event.plain_result(result)
+            return
+
+        yield event.plain_result(
+            self._format_list_reply(result, dir_path, page, page_size, file_type)
+        )
+
+    @filter.command("imgstat", alias={"统计"})
+    async def cmd_imgstat(self, event: AstrMessageEvent, folder_name: str = None):
+        """统计目录文件数：/imgstat [目录]"""
+        if not event.is_admin():
+            yield event.plain_result("此指令仅限管理员使用")
+            return
+
+        dir_path = (folder_name or "").strip()
+        if not dir_path:
+            arg_text = self._strip_command_prefix(
+                self._extract_plain_text(event),
+                {"imgstat", "统计"},
+            )
+            dir_path = arg_text.strip()
+
+        result = await self.list_files(dir_path=dir_path, sum_only=True)
+        if isinstance(result, str):
+            yield event.plain_result(result)
+            return
+
+        total = result.get("sum")
+        if total is None:
+            total = result.get("totalCount", "未知")
+        display_dir = dir_path or "/"
+        yield event.plain_result(f"📊 目录: {display_dir}\n文件总数: {total}")
+
+    @filter.command("imgdel", alias={"删除"})
+    async def cmd_imgdel(self, event: AstrMessageEvent):
+        """删除单个文件：/imgdel <文件路径>"""
+        if not event.is_admin():
+            yield event.plain_result("此指令仅限管理员使用")
+            return
+
+        path = self._strip_command_prefix(
+            self._extract_plain_text(event),
+            {"imgdel", "删除"},
+        )
+        if not path:
+            yield event.plain_result(
+                "参数错误！格式：/imgdel <文件路径>\n例如：/imgdel example/image.jpg"
+            )
+            return
+
+        result = await self.delete_path(path, is_folder=False)
+        if isinstance(result, str):
+            yield event.plain_result(result)
+            return
+
+        if result.get("success") is False:
+            err = result.get("error") or result.get("message") or "删除失败"
+            yield event.plain_result(f"删除失败: {err}")
+            return
+
+        file_id = result.get("fileId") or path
+        yield event.plain_result(f"已删除文件: {file_id}")
+
+    @filter.command("imgdelfolder", alias={"删文件夹"})
+    async def cmd_imgdelfolder(self, event: AstrMessageEvent):
+        """递归删除文件夹：/imgdelfolder <目录> 确认"""
+        if not event.is_admin():
+            yield event.plain_result("此指令仅限管理员使用")
+            return
+
+        arg_text = self._strip_command_prefix(
+            self._extract_plain_text(event),
+            {"imgdelfolder", "删文件夹"},
+        )
+        parts = [p for p in arg_text.split() if p]
+
+        if not parts:
+            yield event.plain_result(
+                "参数错误！格式：/imgdelfolder <目录> 确认\n"
+                "将递归删除目录及其全部内容，必须附加确认词「确认」或 confirm。"
+            )
+            return
+
+        has_confirm = any(p.lower() == "confirm" or p == "确认" for p in parts)
+        path_tokens = [p for p in parts if p.lower() != "confirm" and p != "确认"]
+        path = " ".join(path_tokens).strip()
+
+        if not path:
+            yield event.plain_result("请指定要删除的目录路径。")
+            return
+
+        if not has_confirm:
+            yield event.plain_result(
+                f"危险操作：将递归删除目录「{path}」及其全部内容。\n"
+                f"确认执行请发送：/imgdelfolder {path} 确认"
+            )
+            return
+
+        result = await self.delete_path(path, is_folder=True)
+        if isinstance(result, str):
+            yield event.plain_result(result)
+            return
+
+        if result.get("success") is False:
+            err = result.get("error") or result.get("message") or "删除失败"
+            yield event.plain_result(f"删除文件夹失败: {err}")
+            return
+
+        deleted = result.get("deleted") or []
+        failed = result.get("failed") or []
+        lines = [
+            f"已删除文件夹: {path}",
+            f"成功: {len(deleted)} 个文件",
+        ]
+        if failed:
+            lines.append(f"失败: {len(failed)} 个")
+            for item in failed[:10]:
+                lines.append(f"- {item}")
+            if len(failed) > 10:
+                lines.append(f"... 另有 {len(failed) - 10} 个失败项")
+        yield event.plain_result("\n".join(lines))
 
     @filter.command("上传", alias={"upload"})
     async def upload_image(self, event: AstrMessageEvent, folder_name: str = None, index_spec: str = None):
