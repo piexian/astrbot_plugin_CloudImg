@@ -1,12 +1,18 @@
 # 📅 更新日志
 
+## v1.5.1 (2026-07-23)
+* 新增 LLM 管理工具：`cloudimg_list` / `cloudimg_stat` / `cloudimg_get_file` / `cloudimg_delete` / `cloudimg_delete_folder` / `cloudimg_upload_url`
+* 优化 删文件夹改为会话二次确认（指令与 tool 共用）
+* 修复 列表类型筛选仅末位生效，避免误伤同名目录
+* 修复 `verify_ssl` 默认开启，保护 Token 传输
+
 ## v1.5.0 (2026-07-23)
 * 新增 API Token 鉴权（上传优先 Token，无 Token 回退认证码）
-* 新增 顶层 `verify_ssl` 配置（**默认开启**），统一全部 HTTP 请求的证书校验
+* 新增 顶层 `verify_ssl` 配置（默认开启），统一全部 HTTP 请求的证书校验
 * 新增 `/imglist`（`/列表`）分页浏览目录
 * 新增 `/imgstat`（`/统计`）统计目录文件数
 * 新增 `/imgdel`（`/删除`）删除文件
-* 新增 `/imgdelfolder`（`/删文件夹`）递归删除目录（仅末尾确认词生效）
+* 新增 `/imgdelfolder`（`/删文件夹`）递归删除目录
 
 ## v1.4.6 (2026-07-15)
 * 重构 配置拆分为三个子模块，需重新填写配置

@@ -14,6 +14,7 @@ from astrbot.api.message_components import Video, Reply as ApiReply
 from astrbot.api.star import Context, Star, StarTools
 from astrbot.core.message.components import Image, Plain
 from astrbot.core.platform.astr_message_event import AstrMessageEvent as BaseAstrMessageEvent
+from astrbot.core.utils.session_waiter import SessionController, session_waiter
 
 
 class CloudImgPlugin(Star):
@@ -75,6 +76,24 @@ class CloudImgPlugin(Star):
         self.refresh_effective_keyword_map()
         self.keyword_recent_media_ids: dict[str, list[str]] = {}
         self.keyword_recent_media_kv_key = "keyword_recent_media_ids"
+
+        from .tools.manage import (
+            CloudImgDeleteFolderTool,
+            CloudImgDeleteTool,
+            CloudImgGetFileTool,
+            CloudImgListTool,
+            CloudImgStatTool,
+            CloudImgUploadUrlTool,
+        )
+
+        self.context.add_llm_tools(
+            CloudImgListTool(plugin=self),
+            CloudImgStatTool(plugin=self),
+            CloudImgGetFileTool(plugin=self),
+            CloudImgDeleteTool(plugin=self),
+            CloudImgDeleteFolderTool(plugin=self),
+            CloudImgUploadUrlTool(plugin=self),
+        )
 
     # ==================== 配置文件管理 ====================
 
@@ -385,6 +404,77 @@ class CloudImgPlugin(Star):
 
         display_base_url = self.public_base_url or self.base_url
         return self._build_url_from_base(display_base_url, src_value)
+
+    def resolve_media_display_url(self, path: str) -> str:
+        """将图床路径/相对路径解析为对外可访问完整 URL。"""
+        value = (path or "").strip()
+        if not value:
+            return ""
+
+        parsed = urlparse(value)
+        if parsed.scheme in {"http", "https"} and parsed.netloc:
+            return self._build_upload_display_url(value)
+
+        normalized = value.lstrip("/")
+        if normalized.startswith("file/"):
+            relative = f"/{normalized}"
+        else:
+            relative = f"/file/{normalized}"
+        return self._build_upload_display_url(relative)
+
+    def guess_media_type(self, path_or_url: str) -> str:
+        path = urlparse(path_or_url).path.lower() if "://" in (path_or_url or "") else (path_or_url or "").lower()
+        video_exts = (".mp4", ".avi", ".mov", ".mkv", ".wmv", ".flv", ".webm", ".m4v")
+        image_exts = (".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp")
+        if any(path.endswith(ext) for ext in video_exts):
+            return "video"
+        if any(path.endswith(ext) for ext in image_exts):
+            return "image"
+        return "file"
+
+    async def wait_user_confirm(
+        self,
+        event: AstrMessageEvent,
+        *,
+        timeout: int = 60,
+    ) -> tuple[bool, str]:
+        """会话控制二次确认。返回 (是否确认, 提示文案)。调用前应先提示用户。"""
+        state = {"confirmed": False, "cancelled": False}
+
+        @session_waiter(timeout=timeout, record_history_chains=False)
+        async def _confirm_waiter(controller: SessionController, confirm_event: AstrMessageEvent):
+            text = (getattr(confirm_event, "message_str", None) or "").strip()
+            if not text:
+                for seg in confirm_event.get_messages():
+                    if isinstance(seg, Plain) and getattr(seg, "text", None):
+                        text = str(seg.text).strip()
+                        break
+            lower = text.lower()
+            if text in {"确认", "是"} or lower in {"confirm", "y", "yes"}:
+                state["confirmed"] = True
+                controller.stop()
+                return
+            if text in {"取消", "否"} or lower in {"cancel", "n", "no"}:
+                state["cancelled"] = True
+                controller.stop()
+                return
+            await confirm_event.send(
+                confirm_event.plain_result("请回复「确认」继续，或「取消」中止。")
+            )
+
+        try:
+            await _confirm_waiter(event)
+        except TimeoutError:
+            return False, "确认超时，已取消操作。"
+        except Exception as e:
+            logger.error(f"会话确认失败: {e}")
+            return False, f"确认过程出错: {e}"
+
+        if state["confirmed"]:
+            return True, ""
+        if state["cancelled"]:
+            return False, "已取消操作。"
+        return False, "已取消操作。"
 
     def _extract_media_id(self, relative_file_path: str) -> str:
         """Use normalized path as media ID for dedupe tracking."""
@@ -1452,7 +1542,7 @@ class CloudImgPlugin(Star):
 
     @filter.command("imgdelfolder", alias={"删文件夹"})
     async def cmd_imgdelfolder(self, event: AstrMessageEvent):
-        """递归删除文件夹：/imgdelfolder <目录> 确认"""
+        """递归删除文件夹：/imgdelfolder <目录>（会话二次确认）"""
         if not event.is_admin():
             yield event.plain_result("此指令仅限管理员使用")
             return
@@ -1461,39 +1551,39 @@ class CloudImgPlugin(Star):
             self._extract_plain_text(event),
             {"imgdelfolder", "删文件夹"},
         )
-        parts = [p for p in arg_text.split() if p]
-
-        if not parts:
-            yield event.plain_result(
-                "参数错误！格式：/imgdelfolder <目录> 确认\n"
-                "将递归删除目录及其全部内容，必须附加确认词「确认」或 confirm。"
-            )
-            return
-
-        last = parts[-1]
-        has_confirm = last.lower() == "confirm" or last == "确认"
-        path_tokens = parts[:-1] if has_confirm else parts
-        path = " ".join(path_tokens).strip()
+        path = arg_text.strip()
+        # 兼容旧习惯：末尾带确认词时去掉，仍走会话确认
+        parts = [p for p in path.split() if p]
+        if parts and (parts[-1].lower() == "confirm" or parts[-1] == "确认"):
+            path = " ".join(parts[:-1]).strip()
 
         if not path:
-            yield event.plain_result("请指定要删除的目录路径。")
+            yield event.plain_result(
+                "参数错误！格式：/imgdelfolder <目录>\n"
+                "将提示二次确认后递归删除目录及其全部内容。"
+            )
             return
 
-        if not has_confirm:
-            yield event.plain_result(
-                f"危险操作：将递归删除目录「{path}」及其全部内容。\n"
-                f"确认执行请发送：/imgdelfolder {path} 确认"
-            )
+        yield event.plain_result(
+            f"危险操作：将递归删除目录「{path}」及其全部内容。\n"
+            f"请回复「确认」继续，或「取消」中止。（60 秒内有效）"
+        )
+        confirmed, msg = await self.wait_user_confirm(event, timeout=60)
+        if not confirmed:
+            yield event.plain_result(msg or "已取消操作。")
+            event.stop_event()
             return
 
         result = await self.delete_path(path, is_folder=True)
         if isinstance(result, str):
             yield event.plain_result(result)
+            event.stop_event()
             return
 
         if result.get("success") is False:
             err = result.get("error") or result.get("message") or "删除失败"
             yield event.plain_result(f"删除文件夹失败: {err}")
+            event.stop_event()
             return
 
         deleted = result.get("deleted") or []
@@ -1509,6 +1599,7 @@ class CloudImgPlugin(Star):
             if len(failed) > 10:
                 lines.append(f"... 另有 {len(failed) - 10} 个失败项")
         yield event.plain_result("\n".join(lines))
+        event.stop_event()
 
     @filter.command("上传", alias={"upload"})
     async def upload_image(self, event: AstrMessageEvent, folder_name: str = None, index_spec: str = None):

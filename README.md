@@ -104,11 +104,24 @@
 
 * **删除文件**: `/imgdel <文件路径>`，别名 `/删除`
   * 示例：`/imgdel example/image.jpg`
-* **删除文件夹**: `/imgdelfolder <目录> 确认`，别名 `/删文件夹`
-  * 确认词 `确认` / `confirm` 必须写在**命令末尾**，否则不会执行
-  * 示例：`/imgdelfolder example/folder 确认`
+* **删除文件夹**: `/imgdelfolder <目录>`，别名 `/删文件夹`
+  * 发送后机器人会提示，请在 60 秒内回复「确认」继续，或「取消」中止
+  * 示例：`/imgdelfolder example/folder`
 
-### 5. 关键词映射管理
+### 5. LLM 工具（管理 API）
+
+需配置 **图床网址** 与 **API Token**（上传可回退认证码）。管理员会话中可由模型调用：
+
+| 工具 | 作用 |
+|------|------|
+| `cloudimg_list` | 分页列出目录/文件 |
+| `cloudimg_stat` | 统计目录文件数 |
+| `cloudimg_get_file` | 将路径解析为完整 URL；发出媒体请用本体 `send_message_to_user`（`image`/`video` + `url`） |
+| `cloudimg_delete` | 删除单个文件 |
+| `cloudimg_delete_folder` | 递归删目录（会话二次确认） |
+| `cloudimg_upload_url` | 从 http(s) URL 下载并上传到指定文件夹 |
+
+### 6. 关键词映射管理
 
 * **设置映射**: `/imglink <关键词> <文件夹名1,文件夹名2...> [内容类型]`
   * 例如：`/imglink test test` 或 `/imglink test test,test2 img`
