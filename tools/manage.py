@@ -79,7 +79,7 @@ class CloudImgListTool(FunctionTool):
                 },
                 "count": {
                     "type": "number",
-                    "description": "Optional page size. Defaults to plugin list_page_size.",
+                    "description": "Optional page size. Defaults to plugin list_page_size. Max 50.",
                 },
                 "search": {
                     "type": "string",
@@ -114,9 +114,11 @@ class CloudImgListTool(FunctionTool):
             return err
 
         page_size = self.plugin.list_page_size
+        max_count = 50
         count_val = _as_int(count, 0)
         if count_val <= 0:
             count_val = page_size
+        count_val = max(1, min(count_val, max_count))
 
         result = await self.plugin.list_files(
             dir_path=str(dir or "").strip(),
@@ -158,7 +160,11 @@ class CloudImgStatTool(FunctionTool):
             return err
 
         dir_path = str(dir or "").strip()
-        result = await self.plugin.list_files(dir_path=dir_path, sum_only=True)
+        result = await self.plugin.list_files(
+            dir_path=dir_path,
+            sum_only=True,
+            recursive=True,
+        )
         if isinstance(result, str):
             return _json_err(result)
 
@@ -204,9 +210,14 @@ class CloudImgGetFileTool(FunctionTool):
         if not raw_path:
             return _json_err("path 不能为空")
 
+        if not (self.plugin.base_url or self.plugin.public_base_url):
+            parsed = urlparse(raw_path)
+            if not (parsed.scheme in {"http", "https"} and parsed.netloc):
+                return _json_err("请先配置 base_url 或 public_base_url")
+
         url = self.plugin.resolve_media_display_url(raw_path)
         if not url:
-            return _json_err("无法解析文件 URL，请检查 path 与 base_url/public_base_url")
+            return _json_err("无法解析为可访问的绝对 URL，请检查 path 与 base_url/public_base_url")
 
         media_type = self.plugin.guess_media_type(raw_path or url)
         hint = (
@@ -360,26 +371,37 @@ class CloudImgUploadUrlTool(FunctionTool):
         if not source_url or not folder_name:
             return _json_err("url 与 folder 均为必填")
 
-        parsed = urlparse(source_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            return _json_err("url 必须是 http(s) 链接")
-
-        data = await self.plugin.download_image(source_url)
+        data, content_type, filename, dl_err = await self.plugin.download_url_for_upload(
+            source_url,
+            max_bytes=20 * 1024 * 1024,
+            timeout_sec=30.0,
+        )
+        if dl_err:
+            return _json_err(dl_err)
         if not data:
             return _json_err("下载源文件失败")
 
-        filename = self.plugin._guess_filename_from_url(source_url, ".jpg")
-        result = await self.plugin.upload_to_cloudflare_imgbed(data, folder_name, filename)
+        upload_name = filename or "upload.bin"
+        result = await self.plugin.upload_to_cloudflare_imgbed(
+            data, folder_name, upload_name
+        )
         if not isinstance(result, str):
             return _json_err("上传失败")
         if not result.startswith("http"):
             return _json_err(result)
 
+        media_type = self.plugin.guess_media_type(upload_name or result)
+        if content_type:
+            major = content_type.split(";", 1)[0].strip().lower().split("/", 1)[0]
+            if major in {"image", "video"}:
+                media_type = major
+
         return _json_ok(
             {
                 "url": result,
                 "folder": folder_name,
-                "filename": filename,
-                "media_type": self.plugin.guess_media_type(filename or result),
+                "filename": upload_name,
+                "media_type": media_type,
+                "content_type": content_type,
             }
         )

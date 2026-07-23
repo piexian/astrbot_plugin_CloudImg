@@ -74,6 +74,12 @@
                     "step": 1
                 },
                 "default": 10
+            },
+            "url_upload_whitelist": {
+                "description": "URL 上传附加白名单",
+                "type": "list",
+                "hint": "默认已含图床域名；此处追加其它允许主机。",
+                "default": []
             }
         }
     },

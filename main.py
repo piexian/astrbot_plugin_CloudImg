@@ -1,10 +1,12 @@
 import asyncio
+import ipaddress
 import json
 import os
 import random
 import re
+import socket
 import string
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 import aiohttp
 
@@ -46,6 +48,9 @@ class CloudImgPlugin(Star):
             min_value=5,
             max_value=50,
             default=10,
+        )
+        self.url_upload_whitelist = self._normalize_host_whitelist(
+            manage.get("url_upload_whitelist", [])
         )
 
         # ── 随机获取设置 ──
@@ -406,21 +411,28 @@ class CloudImgPlugin(Star):
         return self._build_url_from_base(display_base_url, src_value)
 
     def resolve_media_display_url(self, path: str) -> str:
-        """将图床路径/相对路径解析为对外可访问完整 URL。"""
+        """将图床路径/相对路径解析为对外可访问完整 HTTP(S) URL；无法拼出绝对地址时返回空串。"""
         value = (path or "").strip()
         if not value:
             return ""
 
         parsed = urlparse(value)
         if parsed.scheme in {"http", "https"} and parsed.netloc:
-            return self._build_upload_display_url(value)
-
-        normalized = value.lstrip("/")
-        if normalized.startswith("file/"):
-            relative = f"/{normalized}"
+            resolved = self._build_upload_display_url(value)
         else:
-            relative = f"/file/{normalized}"
-        return self._build_upload_display_url(relative)
+            if not (self.public_base_url or self.base_url):
+                return ""
+            normalized = value.lstrip("/")
+            if normalized.startswith("file/"):
+                relative = f"/{normalized}"
+            else:
+                relative = f"/file/{normalized}"
+            resolved = self._build_upload_display_url(relative)
+
+        resolved_parsed = urlparse(resolved)
+        if resolved_parsed.scheme not in {"http", "https"} or not resolved_parsed.netloc:
+            return ""
+        return resolved
 
     def guess_media_type(self, path_or_url: str) -> str:
         path = urlparse(path_or_url).path.lower() if "://" in (path_or_url or "") else (path_or_url or "").lower()
@@ -431,6 +443,240 @@ class CloudImgPlugin(Star):
         if any(path.endswith(ext) for ext in image_exts):
             return "image"
         return "file"
+
+    @staticmethod
+    def _normalize_host_whitelist(value: object) -> list[str]:
+        if isinstance(value, str):
+            candidates = value.replace("，", ",").split(",")
+        elif isinstance(value, list):
+            candidates = value
+        else:
+            candidates = []
+
+        hosts: list[str] = []
+        for item in candidates:
+            host = str(item or "").strip().lower()
+            if not host:
+                continue
+            # 允许用户写 https://example.com/path
+            if "://" in host:
+                parsed = urlparse(host)
+                host = (parsed.hostname or "").lower()
+            host = host.split("/")[0].split(":")[0].strip().rstrip(".")
+            if host.startswith("*."):
+                host = host[2:]
+            if host and host not in hosts:
+                hosts.append(host)
+        return hosts
+
+    @staticmethod
+    def _host_matches_whitelist(host: str, whitelist: list[str]) -> bool:
+        host = (host or "").lower().rstrip(".")
+        if not host or not whitelist:
+            return False
+        for entry in whitelist:
+            entry = entry.rstrip(".")
+            if not entry:
+                continue
+            if host == entry or host.endswith("." + entry):
+                return True
+        return False
+
+    def _host_from_url(self, value: object) -> str:
+        text = str(value or "").strip()
+        if not text:
+            return ""
+        if "://" not in text:
+            text = f"https://{text}"
+        host = urlparse(text).hostname or ""
+        return host.lower().rstrip(".")
+
+    def _effective_url_upload_whitelist(self) -> list[str]:
+        """生效白名单 = 图床 base_url / public_base_url 主机 + 配置追加白名单。"""
+        hosts: list[str] = []
+        for base in (self.base_url, self.public_base_url):
+            host = self._host_from_url(base)
+            if host and host not in hosts:
+                hosts.append(host)
+        for host in getattr(self, "url_upload_whitelist", None) or []:
+            host = str(host or "").lower().rstrip(".")
+            if host and host not in hosts:
+                hosts.append(host)
+        return hosts
+
+    @staticmethod
+    def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+            return True
+        if ip.is_multicast or ip.is_unspecified:
+            return True
+        if ip.version == 4 and ip in ipaddress.ip_network("169.254.0.0/16"):
+            return True
+        if ip.version == 6 and ip in ipaddress.ip_network("fc00::/7"):
+            return True
+        return False
+
+    def validate_download_url(self, url: str) -> str | None:
+        """校验待下载 URL。通过返回 None，失败返回错误文案。"""
+        value = (url or "").strip()
+        parsed = urlparse(value)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            return "url 必须是有效的 http(s) 链接"
+        if parsed.username or parsed.password:
+            return "url 不允许包含用户名或密码"
+
+        host = parsed.hostname
+        if not host:
+            return "url 主机名无效"
+        host_lower = host.lower().rstrip(".")
+
+        allowed = self._effective_url_upload_whitelist()
+        if not allowed:
+            return "请先配置 base_url 或 public_base_url，或填写 URL 上传主机白名单"
+        if not self._host_matches_whitelist(host_lower, allowed):
+            return (
+                f"主机不在允许列表中：{host_lower}。"
+                f"默认仅允许图床域名，可在 URL 上传白名单中追加"
+            )
+
+        # 开启 SSL 时防止 DNS 重绑定到内网；关闭 SSL 时信任白名单（内网图床）
+        if not self.verify_ssl:
+            return None
+
+        try:
+            ipaddress.ip_address(host)
+            # 字面量 IP 已在白名单中，允许
+            return None
+        except ValueError:
+            pass
+
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        try:
+            addrinfos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except socket.gaierror:
+            return "无法解析主机名"
+        if not addrinfos:
+            return "无法解析主机名"
+
+        for info in addrinfos:
+            try:
+                ip = ipaddress.ip_address(info[4][0])
+            except ValueError:
+                continue
+            if self._is_blocked_ip(ip):
+                return "解析到内网或保留地址，已拒绝（开启 SSL 时禁止 DNS 重绑定）"
+        return None
+
+    @staticmethod
+    def _ext_from_content_type(content_type: str | None) -> str | None:
+        if not content_type:
+            return None
+        mime = content_type.split(";", 1)[0].strip().lower()
+        mapping = {
+            "image/jpeg": ".jpg",
+            "image/jpg": ".jpg",
+            "image/png": ".png",
+            "image/gif": ".gif",
+            "image/bmp": ".bmp",
+            "image/webp": ".webp",
+            "video/mp4": ".mp4",
+            "video/webm": ".webm",
+            "video/quicktime": ".mov",
+            "video/x-matroska": ".mkv",
+            "video/x-msvideo": ".avi",
+            "video/x-ms-wmv": ".wmv",
+            "video/x-flv": ".flv",
+            "video/x-m4v": ".m4v",
+        }
+        return mapping.get(mime)
+
+    async def download_url_for_upload(
+        self,
+        url: str,
+        *,
+        max_bytes: int = 20 * 1024 * 1024,
+        timeout_sec: float = 30.0,
+        max_redirects: int = 5,
+    ) -> tuple[bytes | None, str | None, str | None, str | None]:
+        """安全下载用于上传：URL 校验（与 verify_ssl 联动）、重定向重检、体积与超时限制。
+
+        返回 (data, content_type, filename, error)。
+        """
+        current = (url or "").strip()
+        err = self.validate_download_url(current)
+        if err:
+            return None, None, None, err
+
+        timeout = aiohttp.ClientTimeout(total=timeout_sec)
+        try:
+            async with aiohttp.ClientSession(
+                connector=self._build_connector(),
+                timeout=timeout,
+            ) as session:
+                for _ in range(max_redirects + 1):
+                    err = self.validate_download_url(current)
+                    if err:
+                        return None, None, None, err
+
+                    async with session.get(current, allow_redirects=False) as resp:
+                        if resp.status in {301, 302, 303, 307, 308}:
+                            location = resp.headers.get("Location")
+                            if not location:
+                                return None, None, None, "下载失败：重定向缺少 Location"
+                            current = urljoin(str(resp.url), location)
+                            continue
+
+                        if resp.status != 200:
+                            return None, None, None, f"下载失败：HTTP {resp.status}"
+
+                        content_type = (resp.headers.get("Content-Type") or "").strip() or None
+                        content_length = resp.headers.get("Content-Length")
+                        if content_length:
+                            try:
+                                if int(content_length) > max_bytes:
+                                    return None, None, None, f"文件过大，超过 {max_bytes} 字节限制"
+                            except ValueError:
+                                pass
+
+                        chunks: list[bytes] = []
+                        total = 0
+                        async for chunk in resp.content.iter_chunked(64 * 1024):
+                            if not chunk:
+                                continue
+                            total += len(chunk)
+                            if total > max_bytes:
+                                return None, None, None, f"文件过大，超过 {max_bytes} 字节限制"
+                            chunks.append(chunk)
+
+                        data = b"".join(chunks)
+                        if not data:
+                            return None, None, None, "下载失败：响应体为空"
+
+                        url_name = self._guess_filename_from_url(str(resp.url), "")
+                        ext_from_url = os.path.splitext(url_name)[1].lower() if url_name else ""
+                        known_exts = {
+                            ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp",
+                            ".mp4", ".webm", ".mov", ".mkv", ".avi", ".wmv", ".flv", ".m4v",
+                        }
+                        ext = ext_from_url if ext_from_url in known_exts else None
+                        if not ext:
+                            ext = self._ext_from_content_type(content_type) or ".bin"
+
+                        if url_name and os.path.splitext(url_name)[1]:
+                            base = os.path.splitext(os.path.basename(url_name))[0] or "upload"
+                        else:
+                            base = "upload"
+                        filename = f"{base}{ext}"
+                        return data, content_type, filename, None
+
+                return None, None, None, "下载失败：重定向次数过多"
+        except asyncio.TimeoutError:
+            return None, None, None, "下载超时"
+        except Exception as e:
+            logger.error(
+                f"安全下载失败: url={self._redact_url_for_log(url)}, err={type(e).__name__}"
+            )
+            return None, None, None, "下载失败，请检查 URL 与网络"
 
     async def wait_user_confirm(
         self,
@@ -1552,11 +1798,6 @@ class CloudImgPlugin(Star):
             {"imgdelfolder", "删文件夹"},
         )
         path = arg_text.strip()
-        # 兼容旧习惯：末尾带确认词时去掉，仍走会话确认
-        parts = [p for p in path.split() if p]
-        if parts and (parts[-1].lower() == "confirm" or parts[-1] == "确认"):
-            path = " ".join(parts[:-1]).strip()
-
         if not path:
             yield event.plain_result(
                 "参数错误！格式：/imgdelfolder <目录>\n"
