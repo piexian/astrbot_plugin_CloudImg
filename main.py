@@ -9,14 +9,55 @@ import string
 from urllib.parse import quote, urljoin, urlparse
 
 import aiohttp
-
+from aiohttp.abc import AbstractResolver
 from astrbot import logger
-from astrbot.api.event import filter, AstrMessageEvent
-from astrbot.api.message_components import Video, Reply as ApiReply
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.message_components import Reply as ApiReply
+from astrbot.api.message_components import Video
 from astrbot.api.star import Context, Star, StarTools
 from astrbot.core.message.components import Image, Plain
-from astrbot.core.platform.astr_message_event import AstrMessageEvent as BaseAstrMessageEvent
+from astrbot.core.platform.astr_message_event import (
+    AstrMessageEvent as BaseAstrMessageEvent,
+)
 from astrbot.core.utils.session_waiter import SessionController, session_waiter
+
+
+class _PinnedResolver(AbstractResolver):
+    """Resolve one request's hostname to the addresses already safety-checked."""
+
+    def __init__(self, addresses: list[str]):
+        self._addresses = tuple(addresses)
+
+    async def resolve(
+        self,
+        host: str,
+        port: int = 0,
+        family: int = socket.AF_UNSPEC,
+    ) -> list[dict]:
+        resolved = []
+        for address in self._addresses:
+            try:
+                ip = ipaddress.ip_address(address)
+            except ValueError:
+                continue
+
+            address_family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+            if family not in (socket.AF_UNSPEC, address_family):
+                continue
+            resolved.append(
+                {
+                    "hostname": host,
+                    "host": address,
+                    "port": port,
+                    "family": address_family,
+                    "proto": 0,
+                    "flags": socket.AI_NUMERICHOST,
+                }
+            )
+        return resolved
+
+    async def close(self) -> None:
+        return None
 
 
 class CloudImgPlugin(Star):
@@ -306,9 +347,13 @@ class CloudImgPlugin(Star):
     def _normalize_base_url(self, value: object) -> str:
         return str(value or "").strip().rstrip("/")
 
-    def _build_connector(self) -> aiohttp.TCPConnector:
+    def _build_connector(self, resolver: AbstractResolver | None = None) -> aiohttp.TCPConnector:
         """按 self.verify_ssl 构造 connector，全插件 HTTP 共用。"""
-        return aiohttp.TCPConnector(ssl=self.verify_ssl)
+        return aiohttp.TCPConnector(
+            ssl=self.verify_ssl,
+            resolver=resolver,
+            use_dns_cache=resolver is None,
+        )
 
     def _auth_headers(self) -> dict[str, str]:
         token = (self.api_token or "").strip()
@@ -455,14 +500,25 @@ class CloudImgPlugin(Star):
 
         hosts: list[str] = []
         for item in candidates:
-            host = str(item or "").strip().lower()
-            if not host:
+            text = str(item or "").strip().lower()
+            if not text:
                 continue
-            # 允许用户写 https://example.com/path
-            if "://" in host:
-                parsed = urlparse(host)
-                host = (parsed.hostname or "").lower()
-            host = host.split("/")[0].split(":")[0].strip().rstrip(".")
+
+            try:
+                if "://" in text:
+                    host = urlparse(text).hostname or ""
+                else:
+                    authority = text.split("/", 1)[0].strip()
+                    ip_candidate = authority[2:] if authority.startswith("*.") else authority
+                    try:
+                        ipaddress.ip_address(ip_candidate)
+                        host = ip_candidate
+                    except ValueError:
+                        host = urlparse(f"//{authority}").hostname or ""
+            except ValueError:
+                continue
+
+            host = host.lower().strip().rstrip(".")
             if host.startswith("*."):
                 host = host[2:]
             if host and host not in hosts:
@@ -516,18 +572,34 @@ class CloudImgPlugin(Star):
             return True
         return False
 
-    def validate_download_url(self, url: str) -> str | None:
-        """校验待下载 URL。通过返回 None，失败返回错误文案。"""
+    @staticmethod
+    def _parse_download_url(url: str):
         value = (url or "").strip()
-        parsed = urlparse(value)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            return "url 必须是有效的 http(s) 链接"
-        if parsed.username or parsed.password:
-            return "url 不允许包含用户名或密码"
+        try:
+            parsed = urlparse(value)
+            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                return None, "url 必须是有效的 http(s) 链接"
+            if parsed.username or parsed.password:
+                return None, "url 不允许包含用户名或密码"
+
+            host = parsed.hostname
+            port = parsed.port
+        except ValueError:
+            return None, "url 主机名或端口无效"
+
+        if not host:
+            return None, "url 主机名无效"
+        if port is not None and not 1 <= port <= 65535:
+            return None, "url 端口无效"
+        return parsed, None
+
+    def validate_download_url(self, url: str, *, resolve_dns: bool = True) -> str | None:
+        """校验待下载 URL。通过返回 None，失败返回错误文案。"""
+        parsed, parse_err = self._parse_download_url(url)
+        if parse_err:
+            return parse_err
 
         host = parsed.hostname
-        if not host:
-            return "url 主机名无效"
         host_lower = host.lower().rstrip(".")
 
         allowed = self._effective_url_upload_whitelist()
@@ -550,10 +622,13 @@ class CloudImgPlugin(Star):
         except ValueError:
             pass
 
+        if not resolve_dns:
+            return None
+
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         try:
             addrinfos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-        except socket.gaierror:
+        except OSError:
             return "无法解析主机名"
         if not addrinfos:
             return "无法解析主机名"
@@ -566,6 +641,53 @@ class CloudImgPlugin(Star):
             if self._is_blocked_ip(ip):
                 return "解析到内网或保留地址，已拒绝（开启 SSL 时禁止 DNS 重绑定）"
         return None
+
+    async def _resolve_download_addresses(
+        self,
+        parsed,
+        *,
+        timeout_sec: float,
+    ) -> tuple[list[str] | None, str | None]:
+        """Resolve a validated hostname off the event loop and return pinned addresses."""
+        host = parsed.hostname
+        try:
+            ipaddress.ip_address(host)
+            return [host], None
+        except ValueError:
+            pass
+
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        dns_timeout = min(max(float(timeout_sec), 1.0), 5.0)
+        try:
+            addrinfos = await asyncio.wait_for(
+                asyncio.to_thread(
+                    socket.getaddrinfo,
+                    host,
+                    port,
+                    type=socket.SOCK_STREAM,
+                ),
+                timeout=dns_timeout,
+            )
+        except asyncio.TimeoutError:
+            return None, "DNS 解析超时"
+        except OSError:
+            return None, "无法解析主机名"
+
+        addresses: list[str] = []
+        for info in addrinfos or []:
+            try:
+                address = info[4][0]
+                ip = ipaddress.ip_address(address)
+            except (IndexError, TypeError, ValueError):
+                continue
+            if self._is_blocked_ip(ip):
+                return None, "解析到内网或保留地址，已拒绝（开启 SSL 时禁止 DNS 重绑定）"
+            if address not in addresses:
+                addresses.append(address)
+
+        if not addresses:
+            return None, "无法解析主机名"
+        return addresses, None
 
     @staticmethod
     def _ext_from_content_type(content_type: str | None) -> str | None:
@@ -603,21 +725,35 @@ class CloudImgPlugin(Star):
         返回 (data, content_type, filename, error)。
         """
         current = (url or "").strip()
-        err = self.validate_download_url(current)
+        err = self.validate_download_url(current, resolve_dns=False)
         if err:
             return None, None, None, err
 
         timeout = aiohttp.ClientTimeout(total=timeout_sec)
         try:
-            async with aiohttp.ClientSession(
-                connector=self._build_connector(),
-                timeout=timeout,
-            ) as session:
-                for _ in range(max_redirects + 1):
-                    err = self.validate_download_url(current)
-                    if err:
-                        return None, None, None, err
+            for _ in range(max_redirects + 1):
+                err = self.validate_download_url(current, resolve_dns=False)
+                if err:
+                    return None, None, None, err
 
+                parsed, parse_err = self._parse_download_url(current)
+                if parse_err or parsed is None:
+                    return None, None, None, parse_err or "url 无效"
+
+                resolver = None
+                if self.verify_ssl:
+                    addresses, resolve_err = await self._resolve_download_addresses(
+                        parsed,
+                        timeout_sec=timeout_sec,
+                    )
+                    if resolve_err:
+                        return None, None, None, resolve_err
+                    resolver = _PinnedResolver(addresses or [])
+
+                async with aiohttp.ClientSession(
+                    connector=self._build_connector(resolver),
+                    timeout=timeout,
+                ) as session:
                     async with session.get(current, allow_redirects=False) as resp:
                         if resp.status in {301, 302, 303, 307, 308}:
                             location = resp.headers.get("Location")
@@ -669,7 +805,7 @@ class CloudImgPlugin(Star):
                         filename = f"{base}{ext}"
                         return data, content_type, filename, None
 
-                return None, None, None, "下载失败：重定向次数过多"
+            return None, None, None, "下载失败：重定向次数过多"
         except asyncio.TimeoutError:
             return None, None, None, "下载超时"
         except Exception as e:
